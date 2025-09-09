@@ -1,0 +1,23 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environment
+env/
+venv/
+ENV/
+.venv/
+
+# Streamlit cache / logs
+.streamlit/
+
+# dotenv files
+*.env
+
+# Google credentials
+*.json
+
+# OS-specific files
+.DS_Store
+Thumbs.db
