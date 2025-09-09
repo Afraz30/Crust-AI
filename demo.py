@@ -1,6 +1,5 @@
 import streamlit as st
 import re
-import pickle
 import time
 import faiss
 import numpy as np
@@ -9,17 +8,19 @@ from langchain.schema import Document
 from sklearn.cluster import KMeans
 from sentence_transformers import SentenceTransformer
 from langchain_groq import ChatGroq
-from ddgs import DDGS  # use ddgs instead of duckduckgo_search
+from ddgs import DDGS  # DuckDuckGo Search
 import dotenv
 import requests
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from io import BytesIO
 from google.cloud import videointelligence
 import os
 
 dotenv.load_dotenv()
 
-# Initialize LLM and embedding model
+# ---------------------------
+# Initialize LLM and embeddings
+# ---------------------------
 llm = ChatGroq(
     model="llama-3.1-8b-instant",
     temperature=0,
@@ -29,7 +30,9 @@ llm = ChatGroq(
 )
 embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
 
-# --- Initialize session state ---
+# ---------------------------
+# Initialize Streamlit session state
+# ---------------------------
 if "explanation" not in st.session_state:
     st.session_state.explanation = None
 if "labeled_chunks" not in st.session_state:
@@ -41,37 +44,68 @@ if "selected_label" not in st.session_state:
 if "image_labels" not in st.session_state:
     st.session_state.image_labels = None
 
-# --- Functions ---
+# ---------------------------
+# Helper Functions
+# ---------------------------
 def search_web(query, max_results=3):
     web_info = []
     with DDGS() as ddgs:
         results = ddgs.text(query, max_results=max_results)
-        for result in results:
-            title = result.get("title")
-            snippet = result.get("body")
-            link = result.get("href")
+        for r in results:
+            title = r.get("title")
+            snippet = r.get("body")
+            link = r.get("href")
             web_info.append(f"Title: {title}\nSnippet: {snippet}\nURL: {link}\n")
     return "\n\n".join(web_info)
 
-def search_web_image_safe(query, max_results=1, retries=3, delay=2):
-    attempt = 0
-    while attempt < retries:
-        try:
-            with DDGS() as ddgs:
-                results = ddgs.images(query, max_results=max_results)
-                for result in results:
-                    return result.get("image")
-            return None
-        except Exception as e:
-            if "Ratelimit" in str(e) or "403" in str(e):
-                print(f"Rate limit hit. Retrying in {delay} seconds...")
-                time.sleep(delay)
-                attempt += 1
-            else:
-                print("Image search failed:", e)
-                return None
-    print("Failed to fetch image after retries.")
-    return None
+
+def try_download(url, path):
+    """Download an image to path."""
+    try:
+        r = requests.get(url, timeout=10)
+        r.raise_for_status()
+        with open(path, "wb") as f:
+            f.write(r.content)
+        return True
+    except Exception:
+        return False
+
+
+def is_valid_image(content):
+    """Check if bytes are a valid image."""
+    try:
+        Image.open(BytesIO(content))
+        return True
+    except UnidentifiedImageError:
+        return False
+
+
+def search_web_image_rate_limited(data, save_dir="retrieved_images"):
+    """Download images for multiple queries with rate-limiting and validation."""
+    os.makedirs(save_dir, exist_ok=True)
+    downloaded = {}
+    for key, query in data.items():
+        time.sleep(10)  # global rate limiting
+        found = False
+        with DDGS() as ddgs:
+            results = ddgs.images(
+                keywords=query,
+                region="wt-wt",
+                safesearch="off",
+                size="Large",
+                max_results=3
+            )
+            for r in results:
+                time.sleep(1)
+                if try_download(r["image"], f"{save_dir}/{key}.jpg") and is_valid_image(requests.get(r["image"]).content):
+                    downloaded[key] = f"{save_dir}/{key}.jpg"
+                    found = True
+                    break
+        if not found:
+            downloaded[key] = None
+            print(f"Failed to download any valid image for {key}")
+    return downloaded
+
 
 def generate_explanation(query):
     web_results = search_web(query, max_results=3)
@@ -85,13 +119,13 @@ Here are some web sources related to this topic:
 
 Explain this topic clearly, summarize the key points, and reference the sources provided.
 """
-    explanation = llm.invoke(prompt_template).content.strip()
-    return explanation
+    return llm.invoke(prompt_template).content.strip()
+
 
 def create_faiss_index(text):
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=400, chunk_overlap=50)
     chunks = text_splitter.split_text(text)
-    all_chunks = [Document(page_content=chunk, metadata={"chunk_id": i}) for i, chunk in enumerate(chunks)]
+    all_chunks = [Document(page_content=c, metadata={"chunk_id": i}) for i, c in enumerate(chunks)]
     raw_chunks = [c.page_content for c in all_chunks]
 
     embeddings = embedding_model.encode(raw_chunks)
@@ -103,7 +137,7 @@ def create_faiss_index(text):
     for cluster_id in set(labels):
         rep_idx = list(labels).index(cluster_id)
         rep_chunk = raw_chunks[rep_idx]
-        prompt = f"Give a very short and clear title for the following topic content.\nOnly return the title, nothing else.\n\n{rep_chunk}"
+        prompt = f"Give a very short and clear title for the following topic content.\nOnly return the title.\n\n{rep_chunk}"
         raw_title = llm.invoke(prompt).content.strip()
         clean_title = re.sub(r'^["“”‘’\'*]*|["“”‘’\'*.:]*$', '', raw_title)
         clean_title = re.sub(r'^(Topic Title|Title)\s*[:\-]\s*', '', clean_title, flags=re.IGNORECASE)
@@ -111,15 +145,14 @@ def create_faiss_index(text):
 
     labeled_chunks = []
     for i, chunk_text in enumerate(raw_chunks):
-        chunk_meta = {
-            "chunk_id": all_chunks[i].metadata["chunk_id"],
-            "cluster_id": int(labels[i]),
-            "topic": cluster_topic_titles[labels[i]]
-        }
         labeled_chunks.append({
             "text": chunk_text,
             "embedding": embeddings[i],
-            "metadata": chunk_meta
+            "metadata": {
+                "chunk_id": all_chunks[i].metadata["chunk_id"],
+                "cluster_id": int(labels[i]),
+                "topic": cluster_topic_titles[labels[i]]
+            }
         })
 
     dim = embeddings.shape[1]
@@ -128,15 +161,14 @@ def create_faiss_index(text):
 
     return index, labeled_chunks, cluster_topic_titles
 
+
 def analyze_image_labels(image: Image.Image):
-    """Run Google Video Intelligence API label detection for a single image."""
+    """Use Google Video Intelligence API to extract labels from image."""
     client = videointelligence.VideoIntelligenceServiceClient()
-    # Convert image to bytes
     buf = BytesIO()
     image.save(buf, format="PNG")
     content = buf.getvalue()
 
-    # Treat image as a "video" of 1 frame
     operation = client.annotate_video(
         request={
             "features": [videointelligence.Feature.LABEL_DETECTION],
@@ -149,13 +181,12 @@ def analyze_image_labels(image: Image.Image):
     result = operation.result(timeout=60)
     labels = []
     if result.annotation_results:
-        frame_labels = result.annotation_results[0].segment_label_annotations
-        for label in frame_labels:
+        for label in result.annotation_results[0].segment_label_annotations:
             labels.append(label.entity.description)
     return labels
 
+
 def generate_summary_with_labels(topic_name, labels, labeled_chunks):
-    """Feed labels + chunks to Groq LLM to summarize."""
     chunks_text = "\n".join([c["text"] for c in labeled_chunks if c["metadata"]["topic"] == topic_name])
     prompt = f"""
 You are an expert AI assistant.
@@ -168,10 +199,12 @@ Here are the text chunks related to this topic:
 
 Please summarize the topic clearly, connecting the image labels with the chunks.
 """
-    summary = llm.invoke(prompt).content.strip()
-    return summary
+    return llm.invoke(prompt).content.strip()
 
-# --- Streamlit App ---
+
+# ---------------------------
+# Streamlit UI
+# ---------------------------
 st.title("🧠 Crust AI Topic Explorer with Image Analysis")
 
 query = st.text_input("Enter a topic:", "quantum computing")
@@ -206,23 +239,21 @@ if st.session_state.selected_label is not None:
 
     st.subheader(f"### {topic_name}")
 
-    # Fetch & display image
-    img_url = search_web_image_safe(topic_name)
+    # Download and display image
+    img_url = search_web_image_rate_limited({topic_name: topic_name}).get(topic_name)
     if img_url:
         try:
-            response = requests.get(img_url)
-            img = Image.open(BytesIO(response.content))
+            img = Image.open(img_url)
             st.image(img, caption=topic_name, use_container_width=True)
-            # Analyze image labels
             st.session_state.image_labels = analyze_image_labels(img)
         except Exception as e:
-            st.write("Failed to download or process image.", e)
+            st.write("Failed to process image:", e)
             st.session_state.image_labels = []
     else:
         st.write("No image found.")
         st.session_state.image_labels = []
 
-    # Generate summary with image labels + chunks
+    # Summary with image labels
     if st.session_state.image_labels:
         st.subheader("🖼 Image Labels Detected")
         st.write(", ".join(st.session_state.image_labels))
